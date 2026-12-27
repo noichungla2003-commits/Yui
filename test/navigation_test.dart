@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqlite3/sqlite3.dart';
 import 'package:yui/main.dart';
+import 'package:yui/store.dart';
 
 void main() {
   testWidgets(
     'Calendar tools are in the drawer and history is scoped to work',
     (tester) async {
+      final store = YuiStore(sqlite3.openInMemory());
+      addTearDown(store.close);
       final opened = <String>[];
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(const MethodChannel('yui/device'), (
@@ -15,7 +19,7 @@ void main() {
             if (c.method == 'openService') opened.add(c.arguments['service']);
             return null;
           });
-      await tester.pumpWidget(const MaterialApp(home: Desk()));
+      await tester.pumpWidget(MaterialApp(home: Desk(store: store)));
       await tester.pumpAndSettle();
       expect(find.text('Nhập ảnh lịch'), findsNothing);
       await tester.tap(find.byIcon(Icons.menu));

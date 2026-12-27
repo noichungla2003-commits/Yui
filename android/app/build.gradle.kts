@@ -42,3 +42,8 @@ android {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // Ship the Latin OCR model with the APK so the first scan also works offline.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+}

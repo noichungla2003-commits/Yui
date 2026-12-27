@@ -1,47 +1,21 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-typedef Data = Map<String, dynamic>;
+import 'package:sqlite3/sqlite3.dart';
+import 'store.dart';
+export 'store.dart' show Data, YuiStore;
+
 const device = MethodChannel('yui/device');
-const configuredEndpoint = String.fromEnvironment('SERVER');
-const usbEndpoint = 'http://127.0.0.1:8765';
-const emulatorEndpoint = 'http://10.0.2.2:8765';
-String preferredEndpoint = usbEndpoint;
 
-Future<HttpClientRequest> openRequest(HttpClient client, String action) async {
-  if (configuredEndpoint.isNotEmpty)
-    return client.postUrl(Uri.parse('$configuredEndpoint/$action'));
-  final first = preferredEndpoint;
-  try {
-    return await client.postUrl(Uri.parse('$first/$action'));
-  } on SocketException {
-    final other = first == usbEndpoint ? emulatorEndpoint : usbEndpoint;
-    final request = await client.postUrl(Uri.parse('$other/$action'));
-    preferredEndpoint = other;
-    return request;
-  }
+Future<YuiStore> openStore() async {
+  final path = await device.invokeMethod<String>('databasePath');
+  if (path == null || path.isEmpty)
+    throw StateError('Thiếu đường dẫn dữ liệu Yui.');
+  return YuiStore(sqlite3.open(path));
 }
 
-Future<Data> api(String action, [Data? values]) async {
-  final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
-  try {
-    final req = await openRequest(client, action);
-    req.headers.contentType = ContentType.json;
-    req.write(jsonEncode(values ?? {}));
-    final res = await req.close().timeout(const Duration(seconds: 60));
-    final result = jsonDecode(await utf8.decoder.bind(res).join()) as Data;
-    if (res.statusCode != 200) throw Exception(result['error']);
-    return result;
-  } finally {
-    client.close(force: true);
-  }
-}
-
-Future<String> encodedImage(String path) async =>
-    base64Encode(await File(path).readAsBytes());
-Future<void> releaseImage(String path) async {
+Future<void> releaseTemporaryFile(String path) async {
   await File(path).delete();
 }
 

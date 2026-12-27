@@ -4,7 +4,17 @@ import android.Manifest
 import android.app.*
 import android.content.*
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import com.google.mlkit.vision.text.TextRecognizer
 import android.os.Build
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlin.concurrent.thread
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import io.flutter.embedding.android.FlutterActivity
@@ -43,6 +53,17 @@ class MainActivity:FlutterActivity(){
             try{
                 val key=call.argument<String>("key")?:""
                 when(call.method){
+                    "databasePath" -> result.success(
+                        getDatabasePath("yui.sqlite").apply { parentFile?.mkdirs() }.absolutePath
+                    )
+                    "recognizeSchedule" -> {
+                        val image = File(requireNotNull(call.argument<String>("path"))).canonicalFile
+                        require(image.parentFile == cacheDir.canonicalFile &&
+                                image.name.startsWith("schedule-") && image.isFile) {
+                            "Vui lòng chọn lại ảnh lịch."
+                        }
+                        recognizeSchedule(image, result)
+                    }
                     "workPreviews" -> result.success(WorkNotifications.previews(call.argument<String>("source").orEmpty()))
                     "notificationAccess" -> {
                         startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -75,7 +96,18 @@ class MainActivity:FlutterActivity(){
                         source.copyTo(target,true);source.delete();result.success(target.absolutePath)
                     }
                     "launch"->{result.success(intent.getStringExtra("open"));intent.removeExtra("open")}
-                    "images"->{reply=result;startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="image/*";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)},81)}
+                    "images", "pickLegacy" -> {
+                        check(reply == null) { "Đang chọn tệp." }
+                        val images = call.method == "images"
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            // SQLite file providers use several different MIME types.
+                            type = if (images) "image/*" else "*/*"
+                            if (images) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                        startActivityForResult(intent, if (images) 81 else 82)
+                        reply = result
+                    }
                     "dismiss"->{getSystemService(NotificationManager::class.java).cancel(key.hashCode());result.success(null)}
                     "alarm","cancel"->{
                         val title=call.argument<String>("title")?:"Yui"
@@ -96,12 +128,126 @@ class MainActivity:FlutterActivity(){
             }catch(e:Exception){result.error("device",e.message,null)}
         }
     }
+    private fun recognizeSchedule(file: File, result: MethodChannel.Result) {
+        // Both decoding and waiting for the on-device model happen off the UI thread.
+        thread(name = "YuiScheduleOCR") {
+            try {
+                val image = InputImage.fromFilePath(applicationContext, Uri.fromFile(file))
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                val rows = try {
+                    val text = Tasks.await(recognizer.process(image))
+                    scheduleRows(text, file, image, recognizer)
+                } finally {
+                    recognizer.close()
+                }
+                result.success(rows)
+            } catch (_: Exception) {
+                result.error("ocr", "Không đọc được ảnh lịch. Hãy chọn ảnh rõ nét hơn.", null)
+            }
+        }
+    }
+
+    // ML Kit can return the period column and the course column in separate blocks.
+    // Reassemble items at the same height before parsing the timetable top to bottom.
+    private fun scheduleRows(
+        text: Text, file: File, image: InputImage, recognizer: TextRecognizer
+    ): String {
+        val parts = text.textBlocks.flatMap { it.lines }
+            .mapNotNull { line -> line.boundingBox?.let { it to line.text } }
+            .sortedBy { it.first.centerY() }
+        if (parts.isEmpty()) return text.text
+        val rows = mutableListOf<MutableList<Pair<android.graphics.Rect, String>>>()
+        for (part in parts) {
+            val previous = rows.lastOrNull()?.first()?.first
+            val box = part.first
+            if (previous == null ||
+                box.centerY() - previous.centerY() > minOf(previous.height(), box.height()) / 2) {
+                rows.add(mutableListOf(part))
+            } else {
+                rows.last().add(part)
+            }
+        }
+        // A narrow left column can lose the first digit. Retry just that row
+        // at a larger scale and only accept a match with the same end period.
+        val missing = Regex("""^[-–—]\s*(\d{1,2})\s+[Pp][Hh]""")
+        var bitmap: Bitmap? = null
+        var retries = 0
+        try {
+            return rows.joinToString("\n") { row ->
+                val sorted = row.sortedBy { it.first.left }
+                val line = sorted.joinToString(" ") { it.second }
+                val end = missing.find(line)?.groupValues?.get(1)
+                if (end == null || retries++ >= 8 || image.width.toLong() * image.height > 12000000) {
+                    return@joinToString line
+                }
+                try {
+                    val full = bitmap ?: (BitmapFactory.decodeFile(file.absolutePath) ?: return@joinToString line).also { bitmap = it }
+                    if (full.width != image.width || full.height != image.height) return@joinToString line
+                    val box = sorted.first().first
+                    val top = (box.top - box.height() / 3).coerceAtLeast(0)
+                    val bottom = (box.bottom + box.height() / 3).coerceAtMost(full.height)
+                    val strip = Bitmap.createBitmap(full, 0, top, full.width, bottom - top)
+                    val zoom = Bitmap.createScaledBitmap(strip, strip.width * 2, strip.height * 2, true)
+                    try {
+                        val retry = Tasks.await(recognizer.process(InputImage.fromBitmap(zoom, 0)))
+                        val start = Regex("""^\s*(\d{1,2})\s*[-–—]\s*$end\b""")
+                            .find(retry.text)?.groupValues?.get(1)
+                        if (start == null) line else start + line
+                    } finally {
+                        zoom.recycle()
+                        if (strip !== full) strip.recycle()
+                    }
+                } catch (_: Exception) { line }
+            }
+        } finally {
+            bitmap?.recycle()
+        }
+    }
+
+    private fun copyLegacy(uri: Uri, result: MethodChannel.Result) {
+        thread(name = "YuiLegacyImport") {
+            var cache: File? = null
+            try {
+                val file = File.createTempFile("yui-legacy-", ".sqlite", cacheDir)
+                cache = file
+                require(uri.scheme == "content")
+                requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    file.outputStream().use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            total += n
+                            require(total <= 32 * 1024 * 1024)
+                            output.write(buffer, 0, n)
+                        }
+                    }
+                }
+                // Dart deletes this temporary copy after closing the read-only database.
+                result.success(file.absolutePath)
+            } catch (_: Exception) {
+                cache?.delete()
+                result.error("legacy", "Không đọc được tệp. Chọn bản sao demo.sqlite tối đa 32 MB.", null)
+            }
+        }
+    }
+
     @Deprecated("Android result")
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
         super.onActivityResult(requestCode,resultCode,data)
-        if(requestCode!=81)return
+        if(requestCode!=81 && requestCode!=82)return
         val result=reply?:return
         reply=null
+        if (requestCode == 82) {
+            val uri = data?.data
+            when {
+                resultCode != RESULT_OK -> result.success(null)
+                uri == null -> result.error("legacy", "Không mở được tệp đã chọn.", null)
+                else -> copyLegacy(uri, result)
+            }
+            return
+        }
         try{
             val paths=mutableListOf<String>()
             if(resultCode==RESULT_OK && data!=null){

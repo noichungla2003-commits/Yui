@@ -6,7 +6,11 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-typedef Data = Map<String, dynamic>;
+import 'assistant.dart' as helper;
+import 'planner.dart' show wall;
+import 'schedule_ocr.dart';
+import 'legacy_import.dart';
+
 final appearance = ValueNotifier((ThemeMode.system, 0xff755788));
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -50,12 +54,15 @@ void main() {
 }
 
 class Desk extends StatefulWidget {
-  const Desk({super.key});
+  const Desk({super.key, this.store});
+  final YuiStore? store;
   @override
   State<Desk> createState() => _Desk();
 }
 
 class _Desk extends State<Desk> {
+  YuiStore? _store;
+  YuiStore get store => _store!;
   int tab = 0;
   String? active;
   bool busy = false;
@@ -76,6 +83,7 @@ class _Desk extends State<Desk> {
   @override
   void dispose() {
     clockTick?.cancel();
+    if (widget.store == null) _store?.close();
     device.setMethodCallHandler(null);
     super.dispose();
   }
@@ -89,6 +97,7 @@ class _Desk extends State<Desk> {
   @override
   void initState() {
     super.initState();
+    _store = widget.store;
     clockTick = Timer.periodic(const Duration(seconds: 20), (_) {
       if (!busy && !refreshing) reload();
     });
@@ -97,6 +106,7 @@ class _Desk extends State<Desk> {
       if (m.method == 'opened') await open(m.arguments.toString());
     });
     reload().then((_) async {
+      if (!mounted || error.isNotEmpty) return;
       final k = await device.invokeMethod<String>('launch');
       if (k != null) await open(k);
     });
@@ -116,7 +126,16 @@ class _Desk extends State<Desk> {
       } on MissingPluginException {
         deviceZone = null;
       }
-      final r = await api('state', {'device_zone': deviceZone});
+      if (!mounted) return;
+      if (_store == null) {
+        final opened = await openStore();
+        if (!mounted || _store != null) {
+          opened.close();
+          return;
+        }
+        _store = opened;
+      }
+      final r = store.state(deviceZone);
 
       if (!mounted) return;
       setState(() {
@@ -140,12 +159,16 @@ class _Desk extends State<Desk> {
         },
         int.tryParse(settings['color'] ?? '') ?? 0xff755788,
       );
-      await syncAlarms();
+      try {
+        await syncAlarms();
+      } on PlatformException {
+        note('Đã đọc dữ liệu. Hãy kiểm tra quyền thông báo và lời nhắc.');
+      }
     } catch (e) {
       if (mounted)
         setState(
           () => error =
-              'Chưa kết nối được server Yui trên Windows. Kiểm tra cửa sổ server rồi bấm Thử lại.',
+              'Không đọc được dữ liệu trên điện thoại. Hãy kiểm tra bộ nhớ rồi bấm Thử lại.',
         );
     } finally {
       refreshing = false;
@@ -225,7 +248,7 @@ class _Desk extends State<Desk> {
     'voice': speak,
   });
   Future<void> setting(String k, String v) async {
-    await api('setting', {'name': k, 'value': v});
+    store.setting(k, v);
     settings[k] = v;
   }
 
@@ -249,32 +272,65 @@ class _Desk extends State<Desk> {
 
   Future<void> edit(Data e) async {
     final keys = ['day', 'name', 'slot', 'room', 'kind'];
-    final v = await form('Duyệt buổi trong lịch', [
-      'Ngày · YYYY-MM-DD',
-      'Tên môn hoặc ca',
-      'Tiết hoặc giờ bắt đầu',
-      'Phòng / địa điểm',
-      'Loại lịch',
-    ], keys.map((k) => e[k]?.toString() ?? '').toList());
-    if (v == null) return;
-    final updated = {...e, ...Map.fromIterables(keys, v)};
+    final incomplete = e['slot']?.toString().startsWith('?-') == true;
+    var values = keys.map((k) => e[k]?.toString() ?? '').toList();
+    while (true) {
+      final v = await form(
+        incomplete
+            ? 'Kiểm tra tiết bắt đầu còn thiếu'
+            : 'Duyệt buổi trong lịch',
+        [
+          'Ngày · YYYY-MM-DD',
+          'Tên môn hoặc ca',
+          'Tiết hoặc giờ bắt đầu',
+          'Phòng / địa điểm',
+          'Loại lịch',
+        ],
+        values,
+      );
+      if (v == null) return;
+      values = v;
+      if (!incomplete ||
+          (v[2].isNotEmpty && !v[2].contains('?') && !v[2].startsWith('-')))
+        break;
+    }
+    final updated = {...e, ...Map.fromIterables(keys, values)};
     updated['zone'] =
         e['zone'] ?? (e['kind'] == 'Lịch học' ? 'Asia/Ho_Chi_Minh' : zone);
-    await api('event', updated);
+    store.saveEvent(updated);
+  }
+
+  Future<void> migrate() async {
+    final choice = await choose(
+      'Nhập bản sao demo.sqlite của Yui 0.2.2? Chỉ chọn tệp của bạn khi chưa có dữ liệu trên máy.',
+      ['Hủy', 'Chọn tệp'],
+    );
+    if (choice != 'Chọn tệp') return;
+    final path = await device.invokeMethod<String>('pickLegacy');
+    if (path == null) return;
+    try {
+      if (!mounted) return;
+      final count = importLegacy(store, path);
+      note('Đã nhập $count bản ghi từ Yui 0.2.2.');
+    } finally {
+      await releaseTemporaryFile(path);
+    }
   }
 
   Future<void> importImages() async {
     final paths = await device.invokeListMethod<String>('images') ?? [];
     for (final path in paths) {
       try {
-        final r = await api('ocr', {'image': await encodedImage(path)});
-        final rows = List<Data>.from(r['events']);
+        final text = await device.invokeMethod<String>('recognizeSchedule', {
+          'path': path,
+        });
+        final rows = parseSchedule(text ?? '');
         if (rows.isEmpty) note('Chưa đọc được lịch từ ảnh này.');
         for (final row in rows) {
           await edit(row);
         }
       } finally {
-        await releaseImage(path);
+        await releaseTemporaryFile(path);
       }
     }
   }
@@ -311,7 +367,7 @@ class _Desk extends State<Desk> {
     try {
       final c = cases.where((x) => x['id'] == id).firstOrNull;
       if (c == null) return;
-      await api('review', {'id': id});
+      store.review(id);
       await device.invokeMethod('dismiss', {'key': id});
       await device.invokeMethod('cancel', {'key': 'unread/$id'});
       if (c['seen'] == 0 &&
@@ -319,7 +375,7 @@ class _Desk extends State<Desk> {
           priority.hasMatch(c['summary']) &&
           c['due'] == null &&
           c['status'] != 'Đã xử lý') {
-        await track(c, 'Đang xử lý', 15, 'Kiểm tra tiến độ · ${c['summary']}');
+        track(c, 'Đang xử lý', 15);
       }
       if (mounted)
         setState(() {
@@ -332,14 +388,9 @@ class _Desk extends State<Desk> {
     }
   }
 
-  Future<void> track(Data c, String status, int minutes, String body) async {
+  void track(Data c, String status, int minutes) {
     final due = DateTime.now().add(Duration(minutes: minutes));
-    await api('track', {
-      'id': c['id'],
-      'status': status,
-      'due': due.toUtc().toIso8601String(),
-    });
-    await alarm(c['id'], 'Theo dõi · ${c['driver']}', body, at: due);
+    store.track(c['id'], status, due: due);
   }
 
   Future<void> addCase() async {
@@ -351,13 +402,13 @@ class _Desk extends State<Desk> {
       ['Alex', 'Truck 104 has a flat front tire.'],
     );
     if (v == null) return;
-    final r = await api('new', {
+    final r = store.importMessage({
       'driver': v[0],
       'body': v[1],
       'day': dt[0],
       'clock': dt[1],
       'zone': zone,
-    });
+    }, demo: true);
     await offerEta(r['id'], v[0], v[1], dt);
     if (priority.hasMatch(v[1])) {
       await alarm(
@@ -387,6 +438,7 @@ class _Desk extends State<Desk> {
       barrierDismissible: false,
       builder: (_) => MessageImport(
         zone: zone,
+        onSave: store.importMessage,
         now: localNow,
         pickMoment: pickMoment,
         target: target,
@@ -409,6 +461,17 @@ class _Desk extends State<Desk> {
     } catch (e) {
       note('Đã lưu tin. Chưa đặt được hẹn ETA. $e');
     }
+    if (target != null && flag('summary') && mounted) {
+      final suggestion = await helper.assist(
+        target,
+        [
+          ...messages,
+          {...result, 'cid': result['id']},
+        ],
+        {'task': 'Write sheet summary'},
+      );
+      if (mounted) await report(target, suggestion);
+    }
   }
 
   Future<void> report(Data c, [String? ai]) async {
@@ -417,8 +480,7 @@ class _Desk extends State<Desk> {
       ['Shift Summary / Key Events', 'Required Follow-Up / Owner'],
       [ai ?? c['summary'], c['owner']],
     );
-    if (v != null)
-      await api('draft', {'id': c['id'], 'summary': v[0], 'owner': v[1]});
+    if (v != null) store.report(c['id'], v[0], v[1]);
   }
 
   Future<void> assist(Data c, String task) async {
@@ -433,34 +495,48 @@ class _Desk extends State<Desk> {
       if (v == null) return;
       draft = v[0];
     }
-    final res = await api('ai', {'id': c['id'], 'task': task, 'draft': draft});
+    bool useModel = false;
+    if (helper.modelConfigured) {
+      final selection = await choose(
+        'Dùng mẫu trên máy hay gửi tên tài xế, trạng thái, tin nhắn và bản nháp của vụ này đến ${helper.modelHost}?',
+        ['Dùng mẫu ngoại tuyến', 'Gửi tới ${helper.modelHost}'],
+      );
+      if (selection == null) return;
+      useModel = selection.startsWith('Gửi tới ');
+    }
+    final text = await helper.assist(c, messages, {
+      'task': task,
+      'draft': draft,
+      'useModel': useModel,
+    });
+    if (!mounted) return;
     if (task == 'Suggest one unresolved follow-up') {
-      if (res['text'].toString().trim().toUpperCase() == 'NONE') {
-        note('AI chưa tìm thấy việc mới cần hỏi.');
+      if (text.trim().toUpperCase() == 'NONE') {
+        note('Yui chưa tìm thấy việc mới cần hỏi.');
         return;
       }
       final v = await form(
         'Duyệt lời nhắc',
         ['Câu hỏi tiếp theo', 'Sau bao nhiêu phút?'],
-        [res['text'], '15'],
+        [text, '15'],
         save: 'Đặt nhắc',
       );
       if (v != null) {
         final m = int.tryParse(v[1]);
         if (m == null || m < 1 || m > 10080)
           throw Exception('Chọn từ 1 phút đến 7 ngày.');
-        await track(c, v[0], m, v[0]);
+        track(c, v[0], m);
       }
       return;
     }
     if (task == 'Write sheet summary') {
-      await report(c, res['text']);
+      await report(c, text);
       return;
     }
     final v = await form(
       'Đề xuất của Yui',
       ['Duyệt nội dung'],
-      [res['text']],
+      [text],
       save: 'Sao chép',
     );
     if (v != null) await Clipboard.setData(ClipboardData(text: v[0]));
@@ -682,7 +758,7 @@ class _Desk extends State<Desk> {
       ),
     );
     if (save == true)
-      await api('shift', {
+      store.planner.saveShift({
         'id': shift?['id'],
         'day': date,
         'begin': begin,
@@ -702,7 +778,7 @@ class _Desk extends State<Desk> {
     if (v == null) return;
     final at = await pickMoment('Thời điểm thông báo · $zone', localNow);
     if (at == null) return;
-    await api('timer', {
+    store.planner.timer({
       'name': v[0],
       'day': at[0],
       'clock': at[1],
@@ -719,14 +795,12 @@ class _Desk extends State<Desk> {
     String? received,
   }) async {
     if (!RegExp(r'\bETA\b', caseSensitive: false).hasMatch(text)) return;
-    final result = await api('eta_options', {
-      'body': text,
-      'zone': zone,
-      'day': stamp?.first,
-      'clock': stamp?.last,
-      if (received != null) 'received': received,
-    });
-    for (final o in result['options']) {
+    final base = received != null
+        ? DateTime.parse(received)
+        : stamp == null
+        ? DateTime.now()
+        : wall(stamp.first, stamp.last, zone);
+    for (final o in store.planner.etaOptions(text, base, zone)) {
       final v = await form(
         'Hẹn theo ETA · ${o['zone']}',
         ['Tên lời nhắc', 'Ngày (YYYY-MM-DD)', 'Giờ đến (HH:mm)'],
@@ -734,7 +808,7 @@ class _Desk extends State<Desk> {
         save: 'Đặt hẹn',
       );
       if (v != null)
-        await api('timer', {
+        store.planner.timer({
           'name': v[0],
           'day': v[1],
           'clock': v[2],
@@ -762,16 +836,18 @@ class _Desk extends State<Desk> {
     );
     if (await choose('Hủy lời nhắc này?', ['Giữ lại', 'Hủy hẹn giờ']) ==
         'Hủy hẹn giờ')
-      await api('delete_timer', {'id': t['id']});
+      store.deleteTimer(t['id']);
   }
 
   Future<void> syncAlarms() async {
-    if (!restored) {
+    // A reboot or force-stop clears AlarmManager but can leave our cache intact.
+    // Re-register future reminders once per app launch with the same keys.
+    final firstLoad = !restored;
+    if (firstLoad) {
       try {
         final old = await device.invokeMapMethod<String, String>('alarmCache');
         scheduled.addAll(old ?? {});
       } on MissingPluginException {}
-      restored = true;
     }
     final previous = Map<String, String>.from(scheduled);
     final keep = <String>{};
@@ -785,12 +861,24 @@ class _Desk extends State<Desk> {
       if (!at.isAfter(now)) return;
       keep.add(key);
       final signature = '${at.millisecondsSinceEpoch}|$title|$body';
-      if (scheduled[key] != signature) {
+      if (firstLoad || scheduled[key] != signature) {
         await alarm(key, title, body, at: at);
         scheduled[key] = signature;
       }
     }
 
+    for (final c in cases) {
+      if (c['due'] != null && c['status'] != 'Đã xử lý') {
+        await plan(
+          c['id'],
+          'Theo dõi · ${c['driver']}',
+          c['status'] == 'Đang xử lý'
+              ? 'Kiểm tra tiến độ · ${c['summary']}'
+              : c['status'],
+          DateTime.parse(c['due']),
+        );
+      }
+    }
     for (final e in events) {
       if (e['at'] != null)
         await plan(
@@ -839,6 +927,7 @@ class _Desk extends State<Desk> {
         scheduled.entries.any((e) => previous[e.key] != e.value)) {
       await device.invokeMethod('storeAlarmCache', scheduled);
     }
+    restored = true;
   }
 
   Future<void> timeZone() async {
@@ -923,7 +1012,7 @@ class _Desk extends State<Desk> {
               children: [
                 toggle('voice', 'Đọc cảnh báo ưu tiên'),
                 toggle('unread', 'Nhắc tin chưa đọc', true),
-                toggle('summary', 'AI tóm tắt khi có cập nhật'),
+                toggle('summary', 'Gợi ý tóm tắt khi có cập nhật'),
                 toggle('remind', 'Nhắc kiểm tra vụ đã xem', true),
               ],
             ),
@@ -972,6 +1061,15 @@ class _Desk extends State<Desk> {
               }),
             ],
           ),
+          if (events.isEmpty &&
+              cases.isEmpty &&
+              shifts.isEmpty &&
+              timers.isEmpty)
+            drawerItem(
+              'Nhập dữ liệu 0.2.2',
+              migrate,
+              icon: Icons.file_open_outlined,
+            ),
         ],
       ),
     ),
@@ -1019,9 +1117,11 @@ class _Desk extends State<Desk> {
     }
     if (v == 'Xóa' &&
         await choose('Xóa mục này?', ['Giữ lại', 'Xóa']) == 'Xóa') {
-      await api(e['shift'] == true ? 'delete_shift' : 'delete', {
-        'id': e['id'],
-      });
+      if (e['shift'] == true) {
+        store.deleteShift(e['id']);
+      } else {
+        store.deleteEvent(e['id']);
+      }
       if (e['shift'] != true)
         await device.invokeMethod('cancel', {'key': 'event/${e['id']}'});
     }
@@ -1412,10 +1512,10 @@ class _Desk extends State<Desk> {
         final n = int.tryParse(v[1]);
         if (n == null || n < 1 || n > 10080)
           throw Exception('Chọn 1 phút đến 7 ngày.');
-        await track(c, v[0], n, v[0]);
+        track(c, v[0], n);
       }),
       btn('Đóng vụ', () async {
-        await api('track', {'id': c['id'], 'status': 'Đã xử lý', 'due': null});
+        store.track(c['id'], 'Đã xử lý');
         await device.invokeMethod('cancel', {'key': c['id']});
       }),
     ]),
@@ -1425,7 +1525,10 @@ class _Desk extends State<Desk> {
     if (c['submitted'] != null) Text('Submitted · ${c['submitted']}'),
     buttons([
       btn('Sửa nháp', () => report(c)),
-      btn('AI viết report', () => assist(c, 'Write sheet summary')),
+      btn(
+        helper.modelConfigured ? 'AI viết report' : 'Gợi ý report',
+        () => assist(c, 'Write sheet summary'),
+      ),
       btn('Soạn cho tài xế', () => assist(c, 'Draft reply to driver')),
       btn('Sửa tiếng Anh', () => assist(c, 'Refine English reply')),
       btn(
@@ -1438,7 +1541,7 @@ class _Desk extends State<Desk> {
       ),
       if (c['submitted'] == null)
         btn('Nộp vào demo', () async {
-          await api('submit', c);
+          store.report(c['id'], c['summary'], c['owner'], submit: true);
         })
       else
         btn('Chép 3 ô O–Q', () async {
@@ -1468,7 +1571,7 @@ class _Desk extends State<Desk> {
       photo = customWallpaper(bg);
     }
     return Scaffold(
-      drawer: menu(),
+      drawer: localNow.isEmpty ? null : menu(),
       appBar: AppBar(
         title: Text(
           tab == 0
@@ -1504,7 +1607,9 @@ class _Desk extends State<Desk> {
                       child: const Text('Thử lại'),
                     ),
                   ),
-                if (tab == 0)
+                if (localNow.isEmpty) ...[
+                  if (error.isEmpty) const LinearProgressIndicator(),
+                ] else if (tab == 0)
                   ...calendar()
                 else if (c != null)
                   ...details(c)

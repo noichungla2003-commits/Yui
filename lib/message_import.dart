@@ -5,12 +5,14 @@ class MessageImport extends StatefulWidget {
   const MessageImport({
     super.key,
     required this.zone,
+    required this.onSave,
     required this.now,
     required this.pickMoment,
     this.target,
   });
 
   final String zone, now;
+  final Data Function(Data) onSave;
   final Future<List<String>?> Function(String, String) pickMoment;
   final Data? target;
 
@@ -139,7 +141,7 @@ class _MessageImportState extends State<MessageImport> {
       },
     };
     try {
-      final result = await api('import_message', data);
+      final result = widget.onSave(data);
       if (mounted) Navigator.pop(context, {...data, ...result});
     } catch (e) {
       if (mounted)
@@ -147,7 +149,7 @@ class _MessageImportState extends State<MessageImport> {
           saving = false;
           error = e.toString().startsWith('Exception: ')
               ? e.toString().substring(11)
-              : 'Chưa lưu được. Kiểm tra kết nối server Yui và thử lại.';
+              : 'Chưa lưu được. Kiểm tra dữ liệu trên máy và thử lại.';
         });
     }
   }
@@ -233,7 +235,7 @@ class _MessageImportState extends State<MessageImport> {
               ),
               Text(
                 posted == null
-                    ? 'Chỉ lưu trên server Yui của bạn. Không gửi tin đi.'
+                    ? 'Chỉ lưu trên điện thoại này. Không gửi tin đi.'
                     : 'Kiểm tra tài khoản, nội dung và giờ nhận trong app gốc. Thông báo có thể bị cắt hoặc gộp.',
               ),
               if (error.isNotEmpty)

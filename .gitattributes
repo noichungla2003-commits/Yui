@@ -1,8 +1,5 @@
 * text=auto
 android/gradlew text eol=lf
 android/gradlew.bat text eol=crlf
-server/data/PT binary
-server/data/zones/** binary
-*.traineddata binary
 *.jar binary
 *.ttf binary
